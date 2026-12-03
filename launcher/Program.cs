@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Лаунчер Star Conflict Europe - Unofficial Server")]
 [assembly: AssemblyCompany("Star Conflict Community")]
 [assembly: AssemblyProduct("SC Launcher")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.4.0")]
+[assembly: AssemblyFileVersion("1.0.4.0")]
 
 namespace SCCommunitySetup
 {
@@ -97,6 +97,15 @@ namespace SCCommunitySetup
             controlsAddLink(links, UiText.T("САЙТ", "WEBSITE"), WebsiteUrl);
             controlsAddLink(links, "DISCORD", DiscordUrl);
             controlsAddLink(links, UiText.T("НАСТРОЙКА", "SETTINGS"), null);
+            // 1.0.4: a permanent call for help with connecting (owner 2026-11-30)
+            LinkLabel help = new LinkLabel {
+                Text = UiText.T("Не получается подключиться? Поможем в Discord →", "Can't connect? We'll help you on Discord →"),
+                AutoSize = true, Font = new Font("Segoe UI Semibold", 10.5F), Margin = new Padding(24, 7, 0, 0),
+                LinkColor = Color.FromArgb(232, 170, 60), ActiveLinkColor = Color.White, VisitedLinkColor = Color.FromArgb(232, 170, 60),
+                LinkBehavior = LinkBehavior.HoverUnderline
+            };
+            help.LinkClicked += delegate { Process.Start(new ProcessStartInfo(DiscordUrl) { UseShellExecute = true }); };
+            links.Controls.Add(help);
             Controls.Add(links);
 
             Panel news = new Panel {
@@ -174,11 +183,17 @@ namespace SCCommunitySetup
 
             Label pathCaption = new Label { Text = UiText.T("Папка установленной игры", "Installed game folder"), AutoSize = true, ForeColor = Color.FromArgb(160, 180, 198), Location = new Point(22, 535), Anchor = AnchorStyles.Bottom | AnchorStyles.Left };
             Controls.Add(pathCaption);
-            gamePath.Text = SetupForm.FindGamePath();
+            // 1.0.1: a folder picked or typed once is remembered (GamePath in launcher-config.ini), so a copy outside
+            // the Steam libraries is found again on the next start; otherwise the Steam libraries are searched.
+            string savedPath = LauncherSettings.Get("GamePath");
+            gamePath.Text = !String.IsNullOrWhiteSpace(savedPath) && SetupForm.IsGameFolder(savedPath) ? savedPath : SetupForm.FindGamePath();
             gamePath.Location = new Point(25, 559); gamePath.Size = new Size(793, 28);
             gamePath.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             gamePath.BackColor = Color.FromArgb(22, 36, 50); gamePath.ForeColor = Color.White; gamePath.BorderStyle = BorderStyle.FixedSingle;
-            gamePath.TextChanged += delegate { RefreshGameState(); };
+            gamePath.TextChanged += delegate {
+                RefreshGameState();
+                try { if (IsGameAvailable()) LauncherSettings.Set("GamePath", Path.GetFullPath(gamePath.Text.Trim())); } catch { }
+            };
             Controls.Add(gamePath);
             Button browse = MakeButton(UiText.T("ОБЗОР…", "BROWSE…"), Color.FromArgb(32, 64, 87));
             browse.Location = new Point(834, 557); browse.Size = new Size(164, 32); browse.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
@@ -351,7 +366,13 @@ namespace SCCommunitySetup
             }
         }
 
-        private async Task CheckAndApplyAsync(bool showResult)
+        // 1.0.4 (SC-234): the start-up check is not repeated by PLAY within 10 minutes for the same game folder
+        private DateTime lastCheckOk = DateTime.MinValue;
+        private string lastCheckRoot;
+
+        private async Task CheckAndApplyAsync(bool showResult) { await CheckAndApplyAsync(showResult, false); }
+
+        private async Task CheckAndApplyAsync(bool showResult, bool fromPlay)
         {
             if (!IsGameAvailable())
             {
@@ -360,6 +381,9 @@ namespace SCCommunitySetup
                     MessageBox.Show(this, UiText.T("Star Conflict не установлен. Нажмите «Установить игру».", "Star Conflict is not installed. Click INSTALL GAME."), UiText.T("Игра не найдена", "Game not found"), MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
+            if (fromPlay && lastCheckRoot != null && (DateTime.UtcNow - lastCheckOk).TotalMinutes < 10 &&
+                String.Equals(lastCheckRoot, Path.GetFullPath(gamePath.Text.Trim()), StringComparison.OrdinalIgnoreCase))
+                return;
             play.Enabled = false;
             status.Text = UiText.T("Проверяем версию лаунчера…", "Checking launcher version…");
             LauncherRelease release = await Task.Run(() => {
@@ -373,9 +397,10 @@ namespace SCCommunitySetup
                 string root = Path.GetFullPath(gamePath.Text.Trim());
                 string updateResult = await Task.Run(() => {
                     // Mods first: loginwnd.lua is one of them, the preset then sets the configured address in it.
-                    try { return ModUpdater.ApplyConfigured(root); }
-                    finally { LauncherMode.EnsurePreset(root); PvpFlags.Ensure(root); }
+                    try { return ModUpdater.ApplyConfigured(root, (i, n) => ShowSourceStatus(i, n)); }
+                    finally { LauncherMode.EnsurePreset(root); PvpFlags.Ensure(root); VersionTag.Ensure(root, true); }
                 });
+                lastCheckOk = DateTime.UtcNow; lastCheckRoot = root;
                 status.ForeColor = Color.FromArgb(89, 205, 124);
                 status.Text = String.IsNullOrEmpty(updateResult) ? UiText.T("ГОТОВО К ЗАПУСКУ", "READY TO PLAY") : updateResult;
                 if (showResult) MessageBox.Show(this, status.Text, UiText.T("Проверка завершена", "Check complete"), MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -383,10 +408,26 @@ namespace SCCommunitySetup
             catch (Exception ex)
             {
                 status.ForeColor = Color.FromArgb(231, 119, 105);
-                status.Text = UiText.T("ТРЕБУЕТСЯ ВНИМАНИЕ", "ATTENTION REQUIRED");
+                status.Text = ex is ModNetworkException
+                    ? UiText.T("НЕТ СВЯЗИ С САЙТОМ МОДОВ: ПОПРОБУЙТЕ VPN", "NO CONNECTION TO THE MOD SITE: TRY A VPN")
+                    : UiText.T("ТРЕБУЕТСЯ ВНИМАНИЕ", "ATTENTION REQUIRED");
                 if (showResult) MessageBox.Show(this, ex.Message, UiText.T("Ошибка проверки", "Check failed"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally { play.Enabled = true; }
+        }
+
+        // 1.0.2: which site the mod check is on, so a slow or blocked main site is visible
+        private void ShowSourceStatus(int index, int count)
+        {
+            // 1.0.4: the sources start with the one that worked last time, so show the site itself
+            string[] all = ModUpdater.Sources();
+            Uri u;
+            string host = index < all.Length && Uri.TryCreate(all[index], UriKind.Absolute, out u) ? u.Host : "?";
+            string text = index == 0
+                ? UiText.T("Проверяем пресет и моды: " + host + "…", "Checking preset and mods: " + host + "…")
+                : UiText.T("Предыдущий сайт не ответил, пробуем " + host + " (" + (index + 1) + " из " + count + ")…",
+                           "The previous site did not answer, trying " + host + " (" + (index + 1) + " of " + count + ")…");
+            try { BeginInvoke((Action)delegate { status.Text = text; }); } catch (InvalidOperationException) { }
         }
 
         private static void WriteLauncherCheckLog(Exception ex)
@@ -436,7 +477,7 @@ namespace SCCommunitySetup
                 InstallGameThroughSteam();
                 return;
             }
-            await CheckAndApplyAsync(false);
+            await CheckAndApplyAsync(false, true);
             try
             {
                 string root = Path.GetFullPath(gamePath.Text.Trim());
@@ -444,7 +485,7 @@ namespace SCCommunitySetup
                 if (!File.Exists(gameExecutable))
                     throw new FileNotFoundException(UiText.T("Не найден исполняемый файл Star Conflict", "Star Conflict executable was not found"), gameExecutable);
                 ProcessStartInfo wrapper = new ProcessStartInfo();
-                wrapper.FileName = Application.ExecutablePath;
+                wrapper.FileName = LauncherSelfUpdate.ExePath;
                 wrapper.Arguments = LauncherMode.QuoteArgument(gameExecutable);
                 wrapper.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
                 wrapper.UseShellExecute = false;
@@ -628,7 +669,7 @@ namespace SCCommunitySetup
             Controls.Add(steamHelp);
 
             TextBox steamCommand = new TextBox();
-            steamCommand.Text = LauncherMode.QuoteArgument(Application.ExecutablePath) + " %command%";
+            steamCommand.Text = LauncherMode.QuoteArgument(LauncherSelfUpdate.ExePath) + " %command%";
             steamCommand.ReadOnly = true;
             steamCommand.Font = new Font("Consolas", 9.5F);
             steamCommand.Location = new Point(27, 434);
@@ -861,6 +902,7 @@ namespace SCCommunitySetup
             // Mod files first: loginwnd.lua may be one of them, and the preset cleanup below then runs on the stock file.
             int restoredFiles = ModUpdater.RestoreOriginals(root);
             PvpFlags.Ensure(root, false, false);
+            VersionTag.Ensure(root, false);
             WriteLog(UiText.T("Возвращено исходных файлов игры: ", "Game files restored: ") + restoredFiles + ".");
             string text = File.ReadAllText(loginFile, Encoding.UTF8);
             string cleaned = RestoreBuiltInServers(RemovePreset(text));
@@ -973,8 +1015,10 @@ namespace SCCommunitySetup
                 if (LauncherSettings.GetBoolean("SuppressLocalServer", true))
                     localServerGuard = LocalServerGuard.Disable(gameRoot);
                 // Mods first: loginwnd.lua is one of them, the preset then sets the configured address in it.
+                // 1.0.1: a network failure no longer blocks the game: the mods installed earlier stay in place.
                 try { ModUpdater.ApplyConfigured(gameRoot); }
-                finally { EnsurePreset(gameRoot); PvpFlags.Ensure(gameRoot); }
+                catch (Exception ex) { WriteLauncherLog("Mod update failed, starting the game anyway: " + ex.Message); }
+                finally { EnsurePreset(gameRoot); PvpFlags.Ensure(gameRoot); VersionTag.Ensure(gameRoot, true); }
 
                 ProcessStartInfo start = new ProcessStartInfo();
                 start.FileName = executable;
@@ -1120,7 +1164,8 @@ namespace SCCommunitySetup
         // Built-in values, so the exe works alone; a key in launcher-config.ini overrides them (an empty value disables).
         private static readonly Dictionary<string, string> Defaults = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
             { "NewsFeedUrl", "https://star-conflict-eu-server.mak17.workers.dev/news.json https://sc.profit-cat.com/news.json" },
-            { "ModManifestUrl", "https://star-conflict-eu-server.mak17.workers.dev/sc-mods/manifest.txt https://sc.profit-cat.com/sc-mods/manifest.txt" }
+            // 1.0.2: the RU mirror (plain HTTP, accepted only with a valid signature) second, the Contabo mirror last
+            { "ModManifestUrl", "https://star-conflict-eu-server.mak17.workers.dev/sc-mods/manifest.txt https://star-conflict.my1.ru/sc-mods/manifest.txt https://sc.profit-cat.com/sc-mods/manifest.txt" }
         };
 
         internal static string Get(string key)
@@ -1531,6 +1576,33 @@ namespace SCCommunitySetup
         }
     }
 
+    // 1.0.3: the launcher's own version for the server-side launcher mark (loginwnd.lua reads the global SC_LAUNCHER_EXE,
+    // accounts.userdata.scLauncher = "u49/1.0.3"). Written as the first line of gameplaywnd.lua, which is not a mod file (no
+    // hash mismatch, nothing re-downloaded) and which the launcher already edits for the PvP boxes; removed on
+    // "Remove modification". Never throws: a locked file only means no version in the mark.
+    internal static class VersionTag
+    {
+        private const string RelativePath = @"data\ui\scripts\windows\gameplaywnd.lua";
+        private static readonly Regex Line = new Regex("^SC_LAUNCHER_EXE = \"[0-9.]*\" -- SC-Launcher\r?\n");
+
+        internal static void Ensure(string gameRoot, bool on)
+        {
+            try
+            {
+                string file = Path.Combine(gameRoot, RelativePath);
+                if (!File.Exists(file)) return;
+                byte[] bytes = File.ReadAllBytes(file);
+                bool bom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+                string text = new UTF8Encoding(false).GetString(bytes, bom ? 3 : 0, bytes.Length - (bom ? 3 : 0));
+                string desired = Line.Replace(text, "", 1);
+                if (on) desired = "SC_LAUNCHER_EXE = \"" + LauncherSelfUpdate.Current.ToString(3) + "\" -- SC-Launcher\r\n" + desired;
+                if (desired != text) File.WriteAllText(file, desired, new UTF8Encoding(bom));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
     internal sealed class LauncherRelease
     {
         internal Version Version;
@@ -1551,7 +1623,9 @@ namespace SCCommunitySetup
             get { return Normalize(Assembly.GetExecutingAssembly().GetName().Version); }
         }
 
-        internal static string ExePath { get { return Path.GetFullPath(Application.ExecutablePath); } }
+        // 1.0.2: the running process's own file. Application.ExecutablePath goes through a file URI and breaks on folder
+        // names with '#' or '%' (a player 2026-11-21: PLAY said "file not found")
+        internal static string ExePath { get { using (Process self = Process.GetCurrentProcess()) return Path.GetFullPath(self.MainModule.FileName); } }
 
         private static string OldPath
         {
@@ -1578,10 +1652,12 @@ namespace SCCommunitySetup
             foreach (string source in ModUpdater.Sources())
             {
                 Uri uri;
-                if (!Uri.TryCreate(source, UriKind.Absolute, out uri) || uri.Scheme != Uri.UriSchemeHttps) continue;
+                if (!Uri.TryCreate(source, UriKind.Absolute, out uri) || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp)) continue;
                 string manifest;
-                try { using (WebClient client = ModUpdater.NewClient()) manifest = client.DownloadString(uri); }
+                bool signedHttp;
+                try { manifest = ModUpdater.FetchManifest(uri, out signedHttp); }
                 catch (WebException ex) { last = ex; continue; }
+                catch (InvalidDataException ex) { last = ex; continue; }
                 foreach (string raw in manifest.Replace("\r\n", "\n").Split('\n'))
                 {
                     string[] f = raw.Trim().Split('\t');
@@ -1590,7 +1666,8 @@ namespace SCCommunitySetup
                     Uri url;
                     string hash = f[2].Trim().ToUpperInvariant();
                     if (!Version.TryParse(f[1].Trim(), out version) || !Regex.IsMatch(hash, "^[0-9A-F]{64}$") ||
-                        !Uri.TryCreate(f[3].Trim(), UriKind.Absolute, out url) || url.Scheme != Uri.UriSchemeHttps)
+                        !Uri.TryCreate(f[3].Trim(), UriKind.Absolute, out url) ||
+                        !(url.Scheme == Uri.UriSchemeHttps || (signedHttp && url.Scheme == Uri.UriSchemeHttp)))
                         throw new InvalidDataException("Invalid #LAUNCHER line in the mod manifest");
                     version = Normalize(version);
                     return version > Current ? new LauncherRelease { Version = version, Sha256 = hash, Url = url } : null;
@@ -1644,38 +1721,96 @@ namespace SCCommunitySetup
         }
     }
 
+    internal sealed class ModNetworkException : Exception
+    {
+        internal ModNetworkException(Exception inner) : base(UiText.T(
+            "Не удалось связаться ни с основным сайтом, ни с зеркалом. Похоже, соединение блокирует или замедляет провайдер: попробуйте включить VPN и нажать «Проверить обновления». Играть можно и так: уже установленные моды остаются.",
+            "Could not reach the main site or the mirror. Your internet provider may be blocking or slowing the connection: try a VPN and press CHECK FOR UPDATES. You can still play: the mods installed earlier stay in place."), inner) { }
+    }
+
     internal static class ModUpdater
     {
+        // 1.0.2: manifest signature (RSA-3072, PKCS#1 v1.5, SHA-256; the private key stays on the owner's PC). An HTTPS
+        // manifest is used as before; an HTTP manifest (the RU mirror, a free host without TLS) is accepted only with a valid
+        // <manifest>.sig (base64), and only then may its file and launcher URLs be HTTP: every file is checked against the
+        // SHA-256 in the signed manifest, so nothing on the way can swap a file.
+        private const string ManifestPublicKey = "<RSAKeyValue><Modulus>q/fLgwRxE5CzHA1zmay1mTuJgA5DychZymcIllm56dk6l7Z7yhPhokCs066tzOSAtf8LWnWREVjGtFPqrahEmHb84Gs9c0aeeoKxfOBoyGz2PQ6kyWr0+hUkym+yNDqCen2GP94zE7GEpOLwzMoA19Y/RI5/2POKN8ahrXZPZLV2ZQ8tJrQ9uUSn/DSawlZ1C1NciwRmJ3+gWUyZifdbbn6WfLMph9/G19kLVnwz9ioHR/mjHsLPjShkjNI128/ThZFv5fNt3qwba5S7uKjlzZrRwzW63Gu1ikX0xzxkn7fqTfZl7L6ls860kC6okDIdctYAEUaAa0GI4WDDxhUYVTr99xrdssq7eWj8LYd8M5Yu3lCKX+MxcPEZuBTJEyvmbMpOZC+ZVp+VVQPzCVroMepSjmvQZ7AkXDvpjJtjazmnfmA9QfYn2imkAseJz4ESkqHqxosVD+XnSS2fj65eIOGdkGF6z2GOZBSvhMKTt6rlQ9Xhi8oEKef0cMOV46On</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
+
+        internal static string FetchManifest(Uri uri, out bool signedHttp)
+        {
+            signedHttp = false;
+            if (uri.Scheme == Uri.UriSchemeHttps)
+                using (WebClient client = NewClient()) return client.DownloadString(uri);
+            if (uri.Scheme != Uri.UriSchemeHttp) throw new InvalidDataException("Unsupported manifest URL: " + uri);
+            byte[] body, signature;
+            using (WebClient client = NewClient())
+            {
+                body = client.DownloadData(uri);
+                string sig = client.DownloadString(new Uri(uri.AbsoluteUri + ".sig"));
+                try { signature = Convert.FromBase64String(sig.Trim()); }
+                catch (FormatException) { throw new InvalidDataException("Manifest signature is not valid base64: " + uri); }
+            }
+            bool ok;
+            using (RSACryptoServiceProvider rsa = new RSACryptoServiceProvider())
+            {
+                rsa.PersistKeyInCsp = false;
+                rsa.FromXmlString(ManifestPublicKey);
+                ok = rsa.VerifyData(body, CryptoConfig.MapNameToOID("SHA256"), signature);
+            }
+            if (!ok) throw new InvalidDataException("Manifest signature check failed: " + uri);
+            signedHttp = true;
+            return new UTF8Encoding(false).GetString(body);
+        }
+
+        // 1.0.4 (SC-234): the source that worked last time is tried first (LastModSource in launcher-config.ini), so a player
+        // whose ISP blocks the main site does not wait for it on every check
         internal static string[] Sources()
         {
-            return LauncherSettings.Get("ModManifestUrl").Split(new[] { ' ', '|', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> list = LauncherSettings.Get("ModManifestUrl").Split(new[] { ' ', '|', '\t' }, StringSplitOptions.RemoveEmptyEntries).ToList();
+            string last = LauncherSettings.Get("LastModSource");
+            if (!String.IsNullOrEmpty(last) && list.Remove(last)) list.Insert(0, last);
+            return list.ToArray();
+        }
+
+        private static void RememberSource(string source)
+        {
+            try { if (LauncherSettings.Get("LastModSource") != source) LauncherSettings.Set("LastModSource", source); }
+            catch (Exception) { }   // a read-only folder must not fail the check
         }
 
         // ModManifestUrl may list several manifests separated by spaces or '|': the main site first, then
         // mirrors. A network failure (e.g. an ISP resetting *.workers.dev) moves on to the next source;
         // files already installed from the previous one pass the hash check and are not downloaded again.
-        internal static string ApplyConfigured(string gameRoot)
+        internal static string ApplyConfigured(string gameRoot) { return ApplyConfigured(gameRoot, null); }
+
+        // onSource(index, count) is called before each source is tried (1.0.2: the window shows which site it checks)
+        internal static string ApplyConfigured(string gameRoot, Action<int, int> onSource)
         {
             string[] sources = Sources();
             if (sources.Length == 0) return String.Empty;
             Exception last = null;
-            foreach (string source in sources)
+            bool allNetwork = true;
+            for (int i = 0; i < sources.Length; i++)
             {
-                try { return ApplyFrom(gameRoot, source); }
+                string source = sources[i];
+                if (onSource != null) onSource(i, sources.Length);
+                try { string result = ApplyFrom(gameRoot, source); RememberSource(source); return result; }
                 catch (WebException ex) { last = ex; }
-                catch (IOException ex) { last = ex; }
+                catch (IOException ex) { last = ex; if (!(ex.InnerException is System.Net.Sockets.SocketException)) allNetwork = false; }
+                catch (InvalidDataException ex) { last = ex; allNetwork = false; }
             }
+            // 1.0.1: the main site and every mirror failed on the network: say so plainly (owner 2026-11-21)
+            if (allNetwork) throw new ModNetworkException(last);
             throw last;
         }
 
         private static string ApplyFrom(string gameRoot, string manifestUrl)
         {
             Uri manifestUri;
-            if (!Uri.TryCreate(manifestUrl, UriKind.Absolute, out manifestUri) || manifestUri.Scheme != Uri.UriSchemeHttps)
-                throw new InvalidDataException("ModManifestUrl must use HTTPS");
-
-            string manifest;
-            using (WebClient client = NewClient()) manifest = client.DownloadString(manifestUri);
+            if (!Uri.TryCreate(manifestUrl, UriKind.Absolute, out manifestUri))
+                throw new InvalidDataException("Invalid ModManifestUrl");
+            bool signedHttp;
+            string manifest = FetchManifest(manifestUri, out signedHttp);
             string[] lines = manifest.Replace("\r\n", "\n").Split('\n');
             if (lines.Length == 0 || lines[0].Trim() != "SCMOD1")
                 throw new InvalidDataException("Unsupported mod manifest format");
@@ -1693,7 +1828,8 @@ namespace SCCommunitySetup
                 if (!Regex.IsMatch(expectedHash, "^[0-9A-F]{64}$"))
                     throw new InvalidDataException("Invalid SHA-256 for " + relative);
                 Uri fileUri;
-                if (!Uri.TryCreate(fields[2].Trim(), UriKind.Absolute, out fileUri) || fileUri.Scheme != Uri.UriSchemeHttps)
+                if (!Uri.TryCreate(fields[2].Trim(), UriKind.Absolute, out fileUri) ||
+                    !(fileUri.Scheme == Uri.UriSchemeHttps || (signedHttp && fileUri.Scheme == Uri.UriSchemeHttp)))
                     throw new InvalidDataException("Update URL must use HTTPS for " + relative);
 
                 string target = Path.GetFullPath(Path.Combine(gameRoot, relative));
@@ -1797,9 +1933,24 @@ namespace SCCommunitySetup
         internal static WebClient NewClient()
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            WebClient client = new WebClient();
+            WebClient client = new TimeoutWebClient();
             client.Headers[HttpRequestHeader.UserAgent] = "SC-Launcher/" + LauncherSelfUpdate.Current.ToString(3);
             return client;
+        }
+
+        // 1.0.1: the stock WebClient waits 100 s for a response and 300 s for a stalled transfer, per file; an ISP that
+        // freezes the connection instead of resetting it (seen from Russia) made the check run for an hour. Short limits
+        // move on to the mirror or give up quickly; a manifest and every mod file are small.
+        private sealed class TimeoutWebClient : WebClient
+        {
+            protected override WebRequest GetWebRequest(Uri address)
+            {
+                WebRequest request = base.GetWebRequest(address);
+                request.Timeout = 10000;   // 1.0.4 (SC-234): 15 -> 10 s before moving on to the next site
+                HttpWebRequest http = request as HttpWebRequest;
+                if (http != null) http.ReadWriteTimeout = 30000;
+                return request;
+            }
         }
 
         private static void ValidateRelativePath(string path)
